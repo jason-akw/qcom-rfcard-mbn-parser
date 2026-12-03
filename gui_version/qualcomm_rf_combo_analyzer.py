@@ -800,7 +800,7 @@ def _legacy_b826_packets(
                         ul_bw_per_cc=int(entry["ul_bw_code"]),
                         dl_max_antennas_index=int(entry["dl_antenna_index"]),
                         ul_max_antennas_index=int(entry["ul_antenna_index"]),
-                        ul_qam_cap_index=0,
+                        ul_qam_cap_index=int(entry.get("ul_qam_cap_index") or 0),
                     )
                 )
             prop = SimpleNamespace(
@@ -947,12 +947,16 @@ def _parse_legacy_lte_array(
     record: ModuleRecord,
     blob: bytes,
     image: legacy.Elf32Image,
+    *,
+    antenna_table: Sequence[Sequence[int]] | None = None,
 ) -> dict[str, Any] | None:
     found = _find_legacy_lte_array(blob, image)
     if found is None:
         return None
     descriptor_offset, records_offset, count = found
+    active_table = legacy.ANTENNA_TABLE if antenna_table is None else antenna_table
     combinations = []
+    all_entries: list[dict[str, Any]] = []
     for combo_index in range(count):
         offset = records_offset + combo_index * 50
         raw = blob[offset : offset + 50]
@@ -965,40 +969,40 @@ def _parse_legacy_lte_array(
             )
             if band == 0:
                 break
-            dl_pattern, dl_antenna = legacy.antenna_info(dl_ant)
-            ul_pattern, ul_antenna = legacy.antenna_info(ul_ant)
-            entries.append(
-                {
-                    "position": component_index,
-                    "rat": "LTE",
-                    "band": band,
-                    "band_label": f"B{band}",
-                    "band_class_label": (
-                        f"B{band}{legacy.bandwidth_class_label(dl_class)}"
-                    ),
-                    "dl_bw_class_code": dl_class,
-                    "dl_bw_class": legacy.bandwidth_class_label(dl_class),
-                    "dl_bw_code": 0,
-                    "dl_bandwidth": "not stored",
-                    "dl_antenna_index": dl_ant,
-                    "dl_antenna": dl_antenna,
-                    "dl_antenna_pattern": dl_pattern,
-                    "ul_present": bool(ul_class),
-                    "ul_bw_class_code": ul_class,
-                    "ul_bw_class": legacy.bandwidth_class_label(ul_class),
-                    "ul_bw_code": 0,
-                    "ul_bandwidth": "not stored",
-                    "ul_antenna_index": ul_ant,
-                    "ul_antenna": ul_antenna,
-                    "ul_antenna_pattern": ul_pattern,
-                    "ul_qam_cap_index": ul_qam,
-                    "group_index": None,
-                    "feature_word_3_hex": None,
-                    "feature_word_4_hex": None,
-                    "feature_word_5_hex": None,
-                    "raw_hex": component.hex(" "),
-                }
-            )
+            dl_pattern, dl_antenna = legacy.antenna_info(dl_ant, active_table)
+            ul_pattern, ul_antenna = legacy.antenna_info(ul_ant, active_table)
+            entry = {
+                "position": component_index,
+                "rat": "LTE",
+                "band": band,
+                "band_label": f"B{band}",
+                "band_class_label": (
+                    f"B{band}{legacy.bandwidth_class_label(dl_class)}"
+                ),
+                "dl_bw_class_code": dl_class,
+                "dl_bw_class": legacy.bandwidth_class_label(dl_class),
+                "dl_bw_code": 0,
+                "dl_bandwidth": "not stored",
+                "dl_antenna_index": dl_ant,
+                "dl_antenna": dl_antenna,
+                "dl_antenna_pattern": dl_pattern,
+                "ul_present": bool(ul_class),
+                "ul_bw_class_code": ul_class,
+                "ul_bw_class": legacy.bandwidth_class_label(ul_class),
+                "ul_bw_code": 0,
+                "ul_bandwidth": "not stored",
+                "ul_antenna_index": ul_ant,
+                "ul_antenna": ul_antenna,
+                "ul_antenna_pattern": ul_pattern,
+                "ul_qam_cap_index": ul_qam,
+                "group_index": None,
+                "feature_word_3_hex": None,
+                "feature_word_4_hex": None,
+                "feature_word_5_hex": None,
+                "raw_hex": component.hex(" "),
+            }
+            entries.append(entry)
+            all_entries.append(entry)
         combinations.append(
             {
                 "combo_index": combo_index,
@@ -1016,6 +1020,19 @@ def _parse_legacy_lte_array(
                 ),
             }
         )
+    antenna_index_offset = 0
+    antenna_table_source = (
+        "embedded_elf" if antenna_table is not None else "builtin_1based"
+    )
+    if antenna_table is None and all_entries:
+        antenna_index_offset = legacy.infer_antenna_index_offset(
+            all_entries, active_table
+        )
+        if antenna_index_offset:
+            legacy.apply_antenna_index_offset(
+                all_entries, active_table, antenna_index_offset
+            )
+            antenna_table_source = "builtin_0based_calibrated"
     return {
         "metadata": {
             "input_file": record.name,
@@ -1023,6 +1040,8 @@ def _parse_legacy_lte_array(
             "descriptor_discovery": "automatic legacy 50-byte LTE array",
             "record_size": 50,
             "component_size": 8,
+            "antenna_table_source": antenna_table_source,
+            "antenna_index_offset": antenna_index_offset,
         },
         "descriptor": {
             "file_offset": descriptor_offset,
@@ -1038,13 +1057,22 @@ def _parse_legacy_lte_array(
 def parse_legacy(record: ModuleRecord, blob: bytes) -> dict[str, Any]:
     image = legacy.Elf32Image(blob)
     card_name = legacy.rfcard_name_from_symbols(image)
-    lte_result = _parse_legacy_lte_array(record, blob, image)
     try:
         descriptors = legacy.find_descriptors(blob, image)
     except legacy.ParseError:
         if card_name is None:
             raise
         descriptors = []
+    embedded_ant: list[list[int]] | None = None
+    for desc in descriptors:
+        embedded_ant = legacy.read_embedded_antenna_table(
+            blob, desc.antenna_table_file_offset, desc.antenna_table_count
+        )
+        if embedded_ant is not None:
+            break
+    lte_result = _parse_legacy_lte_array(
+        record, blob, image, antenna_table=embedded_ant
+    )
     labeled = _legacy_table_labels(blob, descriptors)
     if not labeled and lte_result is None and card_name is None:
         raise ToolError("No LTE/NR RF-combination descriptors were classified")
@@ -1058,6 +1086,10 @@ def parse_legacy(record: ModuleRecord, blob: bytes) -> dict[str, Any]:
     # dynamic symbol and falls back to structural scanning for stripped ELFs.
     if lte_result is not None:
         parsed.append(("lte_ca", lte_result))
+        if lte_result["metadata"].get("antenna_index_offset"):
+            inference_notes.append(
+                f"LTE CA: calibrated 0-based antenna table (+{lte_result['metadata']['antenna_index_offset']})"
+            )
 
     for table, descriptor, inference in labeled:
         result = legacy.parse_descriptor(
@@ -1082,6 +1114,24 @@ def parse_legacy(record: ModuleRecord, blob: bytes) -> dict[str, Any]:
             inference_notes.append(
                 f"{TABLE_DISPLAY.get(table, table)} at "
                 f"{result['descriptor']['file_offset_hex']}: {inference}"
+            )
+        ant_src = result["metadata"].get("antenna_table_source")
+        if ant_src == "builtin_0based_calibrated":
+            inference_notes.append(
+                f"{TABLE_DISPLAY.get(table, table)}: calibrated 0-based antenna table (+{result['metadata'].get('antenna_index_offset', 1)})"
+            )
+        elif ant_src == "embedded_elf":
+            inference_notes.append(
+                f"{TABLE_DISPLAY.get(table, table)}: using embedded ELF antenna table"
+            )
+        prop_val = result["metadata"].get("property_validation") or {}
+        if prop_val.get("ul_tx_switch_reliable") is False:
+            inference_notes.append(
+                f"{TABLE_DISPLAY.get(table, table)}: UL TX switching suppressed ({prop_val.get('ul_tx_switch_reason')})"
+            )
+        if prop_val.get("power_class_reliable") is False:
+            inference_notes.append(
+                f"{TABLE_DISPLAY.get(table, table)}: power_class field appears shifted ({prop_val.get('invalid_power_class_7_count')} PC7 entries)"
             )
         for combo in result["combinations"]:
             combinations.append(
@@ -1130,7 +1180,8 @@ def parse_legacy(record: ModuleRecord, blob: bytes) -> dict[str, Any]:
                         "ul_bandwidth": entry["ul_bandwidth"],
                         "ul_antenna_index": entry["ul_antenna_index"],
                         "ul_antenna": entry["ul_antenna"],
-                        "ul_qam_cap_index": None,
+                        "ul_qam_cap_index": entry.get("ul_qam_cap_index"),
+                        "max_scs": entry.get("max_scs"),
                         "group_index": entry["group_index"],
                         "feature_word_3": entry["feature_word_3_hex"],
                         "feature_word_4": entry["feature_word_4_hex"],
@@ -1327,10 +1378,12 @@ def _format_bw(bw_str: str) -> str:
 
 def _format_scs_for_comp(comp: dict[str, Any], is_ul: bool = False) -> str:
     base_scs = _format_scs_val(comp.get("max_scs"))
-    bw = comp.get("ul_bandwidth" if is_ul else "dl_bandwidth", "")
+    bw = str(comp.get("ul_bandwidth" if is_ul else "dl_bandwidth", "") or "")
     bw_class = comp.get("ul_bw_class" if is_ul else "dl_bw_class", "A")
     if "_" in bw:
         ccs = len(bw.split("_"))
+    elif "+" in bw:
+        ccs = len(bw.split("+"))
     elif bw_class in ("B", "C"):
         ccs = 2
     elif bw_class == "D":

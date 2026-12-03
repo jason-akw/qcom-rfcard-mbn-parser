@@ -79,58 +79,58 @@ KNOWN_BANDWIDTH_PARTS_MHZ: dict[int, tuple[int, ...]] = {
     2: (10,),
     3: (15,),
     4: (20,),
-    5: (20,),
-    6: (20,),
-    7: (20,),
-    8: (20,),
+    5: (20, 20),
+    6: (20, 20, 20),
+    7: (20, 20, 20, 20),
+    8: (20, 20, 20, 20, 20),
     9: (25,),
     10: (30,),
     11: (40,),
     12: (50,),
-    13: (50,),
-    14: (50,),
-    15: (50,),
-    16: (50,),
+    13: (50, 50),
+    14: (50, 50, 50),
+    15: (50, 50, 50, 50),
+    16: (50, 50, 50, 50, 50),
     17: (60,),
     18: (70,),
     19: (80,),
     20: (90,),
     21: (100,),
     22: (100, 60),
-    23: (100,),
-    24: (100,),
-    25: (100,),
-    26: (100,),
-    27: (100,),
-    28: (100,),
-    29: (100,),
-    30: (40,),
+    23: (100, 100),
+    24: (100, 100, 100),
+    25: (100, 100, 100, 100),
+    26: (100, 100, 100, 100, 100),
+    27: (100, 100, 100, 100, 100, 100),
+    28: (100, 100, 100, 100, 100, 100, 100),
+    29: (100, 100, 100, 100, 100, 100, 100, 100),
+    30: (40, 40),
     31: (60, 40),
     32: (100, 40),
     33: (200,),
-    34: (200,),
-    35: (200,),
-    36: (200,),
-    37: (10,),
-    38: (25,),
+    34: (200, 200),
+    35: (200, 200, 200),
+    36: (200, 200, 200, 200),
+    37: (10, 10),
+    38: (25, 25),
     39: (40, 10),
     40: (40, 20),
     41: (35,),
     42: (30, 20),
-    43: (60,),
-    44: (30,),
+    43: (60, 60),
+    44: (30, 30),
     45: (45,),
     46: (50, 5),
     47: (50, 10),
     48: (50, 15),
     49: (50, 20),
     50: (40, 15),
-    51: (15,),
+    51: (15, 15),
     52: (30, 25),
     53: (20, 10),
     54: (20, 15),
-    55: (5,),
-    56: (80,),
+    55: (5, 5),
+    56: (80, 80),
     57: (80, 20),
     58: (40, 30),
     59: (100, 90),
@@ -427,6 +427,7 @@ class Descriptor:
     descriptor_layout: str
     band_group_layout: str
     antenna_table_va: int | None
+    antenna_table_file_offset: int | None = None
 
 
 @dataclass(frozen=True)
@@ -559,25 +560,60 @@ class Elf32Image:
                 break
             tags[tag] = value
 
-        # Required SysV dynamic entries.
-        hash_va = tags.get(4)    # DT_HASH
-        symtab_va = tags.get(6)  # DT_SYMTAB
-        strtab_va = tags.get(5)  # DT_STRTAB
+        # Dynamic symbol table + string table; count comes from DT_HASH (SysV)
+        # or DT_GNU_HASH (0x6FFFFEF5) fallback.
+        hash_va = tags.get(4)            # DT_HASH
+        gnu_hash_va = tags.get(0x6FFFFEF5)  # DT_GNU_HASH
+        symtab_va = tags.get(6)          # DT_SYMTAB
+        strtab_va = tags.get(5)          # DT_STRTAB
         syment = tags.get(11, 16)
         strsz = tags.get(10)
-        if hash_va is None or symtab_va is None or strtab_va is None:
-            return []
-        if syment < 16:
+        if symtab_va is None or strtab_va is None or syment < 16:
             return []
 
-        hash_offset = self.va_to_offset(hash_va, 8)
         symtab_offset = self.va_to_offset(symtab_va, 16)
         strtab_offset = self.va_to_offset(strtab_va, 1)
-        if hash_offset is None or symtab_offset is None or strtab_offset is None:
+        if symtab_offset is None or strtab_offset is None:
             return []
 
-        _bucket_count, symbol_count = struct.unpack_from("<II", data, hash_offset)
-        if not 1 <= symbol_count <= 1_000_000:
+        symbol_count: int | None = None
+        if hash_va is not None:
+            hash_offset = self.va_to_offset(hash_va, 8)
+            if hash_offset is not None:
+                _bucket_count, nchain = struct.unpack_from("<II", data, hash_offset)
+                if 1 <= nchain <= 1_000_000:
+                    symbol_count = nchain
+        if symbol_count is None and gnu_hash_va is not None:
+            gnu_offset = self.va_to_offset(gnu_hash_va, 16)
+            if gnu_offset is not None:
+                nbuckets, symoffset, bloom_size, _bloom_shift = struct.unpack_from(
+                    "<4I", data, gnu_offset
+                )
+                buckets_off = gnu_offset + 16 + bloom_size * 4
+                chains_off = buckets_off + nbuckets * 4
+                if (
+                    1 <= nbuckets <= 262_144
+                    and bloom_size <= 65_536
+                    and chains_off <= len(data)
+                ):
+                    buckets = struct.unpack_from(f"<{nbuckets}I", data, buckets_off)
+                    max_sym = max(buckets, default=0)
+                    if max_sym == 0:
+                        symbol_count = symoffset
+                    elif max_sym >= symoffset:
+                        idx = max_sym
+                        while True:
+                            ch_off = chains_off + (idx - symoffset) * 4
+                            if ch_off + 4 > len(data) or idx > 1_000_000:
+                                idx = 0
+                                break
+                            val = struct.unpack_from("<I", data, ch_off)[0]
+                            idx += 1
+                            if val & 1:
+                                break
+                        if 1 <= idx <= 1_000_000:
+                            symbol_count = idx
+        if symbol_count is None:
             return []
 
         strtab_end = (
@@ -646,11 +682,62 @@ def make_antenna_table() -> list[list[int]]:
 
 ANTENNA_TABLE = make_antenna_table()
 
+# NR Supplementary Uplink (SUL) bands where single-UL-band combos may legitimately
+# use Rel-16 UL TX switching.
+NR_SUL_BANDS = frozenset({80, 81, 82, 83, 84, 86, 89, 95, 97, 98, 99})
 
-def antenna_info(index: int) -> tuple[list[int] | None, str]:
-    if not 0 <= index < len(ANTENNA_TABLE):
+# Expected component-carrier count for FR1 bandwidth classes A..F.
+FR1_BW_CLASS_CC_COUNT: dict[int, int] = {
+    1: 1,  # A
+    2: 2,  # B
+    3: 2,  # C
+    4: 3,  # D
+    5: 4,  # E
+    6: 5,  # F
+}
+
+
+def read_embedded_antenna_table(
+    data: bytes,
+    table_offset: int | None,
+    antenna_count: int,
+) -> list[list[int]] | None:
+    """Read and validate an embedded 8-byte-per-entry antenna table from the ELF."""
+    if table_offset is None or not 4 <= antenna_count <= 512:
+        return None
+    byte_size = antenna_count * 8
+    if table_offset < 0 or table_offset + byte_size > len(data):
+        return None
+    valid_layers = {0, 1, 2, 4, 6, 8}
+    table: list[list[int]] = []
+    nonzero_rows = 0
+    for idx in range(antenna_count):
+        row = list(data[table_offset + idx * 8 : table_offset + (idx + 1) * 8])
+        if any(v not in valid_layers for v in row):
+            return None
+        # Populated entries must be left-packed (no zero followed by non-zero).
+        seen_zero = False
+        for v in row:
+            if v == 0:
+                seen_zero = True
+            elif seen_zero:
+                return None
+        if any(row):
+            nonzero_rows += 1
+        table.append(row)
+    if nonzero_rows < 3:
+        return None
+    return table
+
+
+def antenna_info(
+    index: int,
+    antenna_table: Sequence[Sequence[int]] | None = None,
+) -> tuple[list[int] | None, str]:
+    table = ANTENNA_TABLE if antenna_table is None else antenna_table
+    if not 0 <= index < len(table):
         return None, f"ANTENNA_INDEX_{index}"
-    pattern = ANTENNA_TABLE[index]
+    pattern = list(table[index])
     populated = [value for value in pattern if value]
     name = "NONE" if not populated else "ANTENNA_" + "_".join(map(str, populated))
     return pattern, name
@@ -688,7 +775,10 @@ def read_combo_header(
     combo_flags = data[offset + 24]
     reserved_byte_1 = data[offset + 25]
     if count_byte_offset == 26:
-        num_band_entries = data[offset + 26]
+        # In the 3-byte-packed property layout (matching RFPD NRComboProperty),
+        # byte +26 stores num_bands in bits 0..5, has_bcs5_counterpart in bit 6,
+        # and higher_power_limit in bit 7; byte +27 is bcs_num.
+        num_band_entries = data[offset + 26] & 0x3F
         reserved_byte_2 = data[offset + 27]
     elif count_byte_offset == 27:
         reserved_byte_2 = data[offset + 26]
@@ -710,6 +800,26 @@ def read_combo_header(
     )
 
 
+def _decode_12b_candidate(
+    words: tuple[int, ...],
+    bw_bits: int,
+) -> tuple[int, int, int, int, int]:
+    """Decode (dl_bw, ul_class, ul_bw, dl_ant, ul_ant) for 6-bit or 7-bit BW 12B layouts."""
+    if bw_bits == 7:
+        dl_bw = words[1] & 0x7F
+        ul_class = (words[1] >> 7) & 0x1F
+        ul_bw = words[2] & 0x7F
+        dl_ant = (words[2] >> 7) & 0x7F
+        ul_ant = ((words[2] >> 14) & 0x03) | ((words[3] & 0x1F) << 2)
+    else:
+        dl_bw = words[1] & 0x3F
+        ul_class = (words[1] >> 6) & 0x1F
+        ul_bw = words[2] & 0x3F
+        dl_ant = (words[2] >> 6) & 0x7F
+        ul_ant = ((words[2] >> 13) & 0x07) | ((words[3] & 0x0F) << 3)
+    return dl_bw, ul_class, ul_bw, dl_ant, ul_ant
+
+
 def infer_band_group_layout(
     data: bytes,
     groups_offset: int,
@@ -719,148 +829,161 @@ def infer_band_group_layout(
     *,
     default_later: bool,
     count_byte_offset: int,
+    antenna_table: Sequence[Sequence[int]] | None = None,
 ) -> str:
-    """Infer band-group packing independently of combo-record layout.
+    """Self-calibrating band-group layout inference for legacy ELF tables.
 
-    Three 12-byte layouts are currently known:
+    Qualcomm's packed band-group struct evolved strictly as ``dl_bw_per_cc``
+    and ``ul_bw_per_cc`` widened from 5 bits (X60 ``compact_8``) to 6 bits
+    (X65/X70 ``x70_legacy_12`` / ``later_generated_12``) to 7 bits
+    (X75/DE ``native_aligned_12``).
 
-    ``x70_legacy_12``
-        word1 bit 6 is a one-bit UL-present flag.
-
-    ``later_generated_12``
-        word1 bits 6..10 hold the full UL class; DL antenna starts at word2
-        bit 6; UL antenna starts at word2 bit 13 and extends into word3.
-
-    ``native_aligned_12``
-        A related native layout places the full UL class at word1 bit 7,
-        DL antenna at word2 bit 7, and UL antenna at word2 bit 14 with
-        continuation in word3 bits 0..4. This layout occurs in Meizu X75 and
-        several Sony/Xperia modules, so it must not be selected by OEM or by
-        the combo-count byte alone.
-
-    The strongest discriminator is semantic rather than OEM-specific:
-    bandwidth class A represents one component carrier, therefore its antenna
-    enum must resolve to a one-element antenna pattern. Decoding a native-
-    aligned table with the later-generated shifts produces doubled enum
-    indexes and multi-element patterns for essentially every class-A group.
+    We score the 6-bit-BW and 7-bit-BW hypotheses across every band group
+    using hard 3GPP/RF invariants:
+      1. Out-of-range UL class / antenna indices / unknown BW enums.
+      2. Component-carrier count consistency between BW class (A..F) and
+         antenna pattern width for both DL and UL.
+      3. UL presence consistency: ``ul_class == 0`` iff ``ul_bw == 0`` and
+         ``ul_ant == 0``.
+      4. Realistic DL MIMO tiebreaker to prevent the 1-bit right-shift trap
+         (where decoding 6-bit-BW ``2x2``/``4x4`` with ``>> 7`` halves indices
+         ``2,3`` into ``1`` [1x1], which still has 1-CC shape).
     """
     if group_size != 12:
         return "compact_8"
 
-    usable = 0
-    native_all_valid = True
-    native_nonzero_ul = 0
+    table = ANTENNA_TABLE if antenna_table is None else antenna_table
 
-    class_a_groups = 0
-    later_class_a_shape_errors = 0
-    native_class_a_shape_errors = 0
-
-    later_evidence = 0
-    native_prefix_word1_set = 0
-    native_prefix_word2_set = 0
-
-    def antenna_component_count(index: int) -> int | None:
-        if not 0 <= index < antenna_count:
+    def ant_cc_count(index: int) -> int | None:
+        if not 0 <= index < antenna_count or not 0 <= index < len(table):
             return None
-        if not 0 <= index < len(ANTENNA_TABLE):
-            return None
-        return sum(1 for value in ANTENNA_TABLE[index] if value)
+        return sum(1 for value in table[index] if value)
 
-    for index in range(band_group_count):
-        offset = groups_offset + index * group_size
-        try:
-            words = struct.unpack_from("<6H", data, offset)
-        except struct.error:
-            break
+    def score_bw_bits(bw_bits: int) -> dict[str, int]:
+        stats = {
+            "usable": 0,
+            "range_errors": 0,
+            "bw_errors": 0,
+            "dl_shape_errors": 0,
+            "ul_shape_errors": 0,
+            "ul_consistency_errors": 0,
+            "ul_eq_dl_bw": 0,
+            "class_a_total": 0,
+            "class_a_1x1": 0,
+            "class_a_2x2_or_4x4": 0,
+            "class_a_4x4": 0,
+            "ul_multi_evidence": 0,
+        }
+        for index in range(band_group_count):
+            offset = groups_offset + index * group_size
+            try:
+                words = struct.unpack_from("<6H", data, offset)
+            except struct.error:
+                break
+            rat_id = words[0] & 0x3
+            band = (words[0] >> 2) & 0x1FF
+            if rat_id not in (1, 2) or not 1 <= band <= 511:
+                continue
+            stats["usable"] += 1
+            dl_class = words[0] >> 11
+            dl_bw, ul_class, ul_bw, dl_ant, ul_ant = _decode_12b_candidate(
+                words, bw_bits
+            )
 
-        rat_id = words[0] & 0x3
-        band = (words[0] >> 2) & 0x1FF
-        if rat_id not in (1, 2) or not 1 <= band <= 511:
-            continue
-        usable += 1
+            if (
+                ul_class > 26
+                or dl_ant >= antenna_count
+                or ul_ant >= antenna_count
+            ):
+                stats["range_errors"] += 1
+                continue
 
-        dl_class = words[0] >> 11
+            if dl_class > 0 and dl_bw not in KNOWN_BANDWIDTH_PARTS_MHZ:
+                stats["bw_errors"] += 1
+            if ul_class > 0 and ul_bw not in KNOWN_BANDWIDTH_PARTS_MHZ:
+                stats["bw_errors"] += 1
 
-        later_ul_class = (words[1] >> 6) & 0x1F
-        later_dl_ant = (words[2] >> 6) & 0x7F
-        later_ul_ant = (
-            ((words[2] >> 13) & 0x07)
-            | ((words[3] & 0x0F) << 3)
+            dl_cc = ant_cc_count(dl_ant)
+            exp_dl_cc = FR1_BW_CLASS_CC_COUNT.get(dl_class)
+            if exp_dl_cc is not None and dl_cc != exp_dl_cc:
+                stats["dl_shape_errors"] += 1
+
+            if ul_class == 0:
+                if ul_ant != 0 or ul_bw != 0:
+                    stats["ul_consistency_errors"] += 1
+            else:
+                if ul_ant == 0 or ul_bw == 0:
+                    stats["ul_consistency_errors"] += 1
+                ul_cc = ant_cc_count(ul_ant)
+                exp_ul_cc = FR1_BW_CLASS_CC_COUNT.get(ul_class)
+                if exp_ul_cc is not None and ul_cc != exp_ul_cc:
+                    stats["ul_shape_errors"] += 1
+                if ul_class == dl_class and ul_bw == dl_bw and dl_bw > 0:
+                    stats["ul_eq_dl_bw"] += 1
+                if ul_class >= 2 or ul_ant >= 8:
+                    stats["ul_multi_evidence"] += 1
+
+            if dl_class == 1 and dl_cc == 1:
+                stats["class_a_total"] += 1
+                layers = table[dl_ant][0] if dl_ant < len(table) else 0
+                if layers == 1:
+                    stats["class_a_1x1"] += 1
+                elif layers in (2, 4):
+                    stats["class_a_2x2_or_4x4"] += 1
+                    if layers == 4:
+                        stats["class_a_4x4"] += 1
+        return stats
+
+    s6 = score_bw_bits(6)
+    s7 = score_bw_bits(7)
+
+    def hard_errors(st: dict[str, int]) -> int:
+        return (
+            st["range_errors"] * 10
+            + st["dl_shape_errors"] * 4
+            + st["ul_shape_errors"] * 4
+            + st["ul_consistency_errors"] * 3
+            + st["bw_errors"] * 2
         )
 
-        native_ul_class = (words[1] >> 7) & 0x1F
-        native_dl_ant = (words[2] >> 7) & 0x7F
-        native_ul_ant = (
-            ((words[2] >> 14) & 0x03)
-            | ((words[3] & 0x1F) << 2)
-        )
+    err6 = hard_errors(s6)
+    err7 = hard_errors(s7)
 
-        native_prefix_word1_set += (words[1] >> 6) & 1
-        native_prefix_word2_set += (words[2] >> 6) & 1
-
-        if native_ul_class:
-            native_nonzero_ul += 1
-
+    if s7["usable"] >= 4:
+        if err7 < err6:
+            return "native_aligned_12"
+        if err6 < err7:
+            return (
+                "later_generated_12"
+                if (default_later or s6["ul_multi_evidence"] > 0)
+                else "x70_legacy_12"
+            )
+        # Hard errors tied: guard against the MIMO-halving 1-bit right-shift trap
+        # where 6-bit-BW indices 2 (2x2) and 3 (4x4) shift right to 1 (1x1).
         if (
-            native_ul_class > 26
-            or native_dl_ant >= antenna_count
-            or native_ul_ant >= antenna_count
+            s6["class_a_2x2_or_4x4"] > s7["class_a_2x2_or_4x4"]
+            and s7["class_a_1x1"] > s6["class_a_1x1"]
         ):
-            native_all_valid = False
-
-        # Class A is a one-CC class. The selected antenna enum must therefore
-        # resolve to exactly one antenna-pattern element. This catches the
-        # characteristic 2x enum-index error without relying on OEM names,
-        # combo size, descriptor size, or count-byte location.
-        if dl_class == 1:
-            class_a_groups += 1
-            later_count = antenna_component_count(later_dl_ant)
-            native_count = antenna_component_count(native_dl_ant)
-            if later_count != 1:
-                later_class_a_shape_errors += 1
-            if native_count != 1:
-                native_class_a_shape_errors += 1
-
-        # Positive evidence for the Sony/Samsung generated layout.
+            return (
+                "later_generated_12"
+                if (default_later or s6["ul_multi_evidence"] > 0)
+                else "x70_legacy_12"
+            )
         if (
-            2 <= later_ul_class <= 26
-            and later_ul_class == dl_class
+            s7["class_a_2x2_or_4x4"] > s6["class_a_2x2_or_4x4"]
+            and s6["class_a_1x1"] > s7["class_a_1x1"]
         ):
-            later_evidence += 1
-        if (
-            (words[3] & 0x0F) != 0
-            and later_ul_ant < antenna_count
-            and later_ul_ant != ((words[2] >> 13) & 0x07)
-        ):
-            later_evidence += 1
+            return "native_aligned_12"
+        if s7["ul_eq_dl_bw"] > s6["ul_eq_dl_bw"]:
+            return "native_aligned_12"
+        if s6["ul_eq_dl_bw"] > s7["ul_eq_dl_bw"]:
+            return (
+                "later_generated_12"
+                if (default_later or s6["ul_multi_evidence"] > 0)
+                else "x70_legacy_12"
+            )
 
-    # Strong native-aligned fingerprint:
-    # - the native fields remain in range;
-    # - class-A groups decode as one-element antenna patterns;
-    # - the later-generated shifts fail that same invariant for most groups.
-    min_bad = max(4, (class_a_groups * 3) // 4)
-    if (
-        usable >= 8
-        and native_all_valid
-        and class_a_groups >= 4
-        and native_class_a_shape_errors == 0
-        and later_class_a_shape_errors >= min_bad
-    ):
-        return "native_aligned_12"
-
-    # Compatibility fallback for a native table with too few class-A groups.
-    # Count-at-+26 remains only a weak hint and is not required.
-    if (
-        usable >= 8
-        and native_all_valid
-        and native_nonzero_ul >= 4
-        and native_prefix_word2_set == 0
-        and native_prefix_word1_set <= max(4, usable // 20)
-        and count_byte_offset == 26
-    ):
-        return "native_aligned_12"
-
-    if later_evidence or default_later:
+    if default_later or s6["ul_multi_evidence"] > 0:
         return "later_generated_12"
     return "x70_legacy_12"
 
@@ -1176,6 +1299,14 @@ def validate_candidate(
         if image.va_to_offset(groups_va, band_group_count * group_size) is None:
             continue
 
+        embedded_ant_offset = (
+            image.va_to_offset(antenna_va, antenna_count * 8)
+            if antenna_va is not None
+            else None
+        )
+        embedded_ant_table = read_embedded_antenna_table(
+            data, embedded_ant_offset, antenna_count
+        )
         band_group_layout = infer_band_group_layout(
             data,
             groups_offset,
@@ -1184,6 +1315,7 @@ def validate_candidate(
             antenna_count,
             default_later=default_later,
             count_byte_offset=selected_count_offset,
+            antenna_table=embedded_ant_table,
         )
 
         valid_groups = True
@@ -1207,15 +1339,10 @@ def validate_candidate(
                 )
             else:
                 dl_antenna_index = (words16[2] >> 6) & 0x7F
-                if band_group_layout == "later_generated_12":
-                    # Later generated packing continues the UL antenna enum
-                    # into the low nibble of word 3.
-                    ul_antenna_index = (
-                        ((words16[2] >> 13) & 0x7)
-                        | ((words16[3] & 0xF) << 3)
-                    )
-                else:
-                    ul_antenna_index = (words16[2] >> 13) & 0x7
+                ul_antenna_index = (
+                    ((words16[2] >> 13) & 0x7)
+                    | ((words16[3] & 0xF) << 3)
+                )
             if dl_antenna_index >= antenna_count or ul_antenna_index >= antenna_count:
                 valid_groups = False
                 break
@@ -1284,6 +1411,8 @@ def find_named_descriptors(
     seen_offsets: set[int] = set()
     for symbol in image.dynamic_symbols():
         name_lower = symbol.name.lower()
+        if "internal" in name_lower:
+            continue
         table_kind: str | None = None
         for suffix, kind in NAMED_COMBO_TABLE_SUFFIXES:
             if name_lower.endswith(suffix):
@@ -1523,6 +1652,11 @@ def make_descriptor(
         )
         band_group_count = highest_group + 1
         descriptor_size = 20
+    antenna_table_file_offset = (
+        image.va_to_offset(antenna_table_va, antenna_count * 8)
+        if antenna_table_va is not None
+        else None
+    )
     return Descriptor(
         file_offset=descriptor_offset,
         virtual_address=image.offset_to_va(descriptor_offset, descriptor_size),
@@ -1539,9 +1673,16 @@ def make_descriptor(
         descriptor_layout=descriptor_layout,
         band_group_layout=band_group_layout,
         antenna_table_va=antenna_table_va,
+        antenna_table_file_offset=antenna_table_file_offset,
     )
 
-def parse_band_group(data: bytes, descriptor: Descriptor, index: int) -> dict[str, Any]:
+def parse_band_group(
+    data: bytes,
+    descriptor: Descriptor,
+    index: int,
+    *,
+    antenna_table: Sequence[Sequence[int]] | None = None,
+) -> dict[str, Any]:
     offset = descriptor.band_groups_file_offset + index * descriptor.band_group_record_size
     if descriptor.band_group_layout == "magnus_native_12":
         raw = data[offset:offset + MAGNUS_INLINE_BAND_GROUP_RECORD_SIZE]
@@ -1559,8 +1700,8 @@ def parse_band_group(data: bytes, descriptor: Descriptor, index: int) -> dict[st
         band = struct.unpack_from("<H", raw, 10)[0]
         band_label = f"B{band}" if rat == "LTE" else f"n{band}"
         dl_bw_class = bandwidth_class_label(dl_bw_class_code)
-        dl_pattern, dl_antenna_name = antenna_info(dl_antenna_index)
-        ul_pattern, ul_antenna_name = antenna_info(ul_antenna_index)
+        dl_pattern, dl_antenna_name = antenna_info(dl_antenna_index, antenna_table)
+        ul_pattern, ul_antenna_name = antenna_info(ul_antenna_index, antenna_table)
         words = struct.unpack_from("<6H", raw)
         return {
             "group_index": index,
@@ -1623,55 +1764,73 @@ def parse_band_group(data: bytes, descriptor: Descriptor, index: int) -> dict[st
     dl_bw_class_code = band_code >> 11
     dl_bw_class = bandwidth_class_label(dl_bw_class_code)
 
-    dl_bw_code = words[1] & 0x3F
-
-    # Qualcomm used at least three related 12-byte band-group packings.
+    # Qualcomm's packed band-group struct evolved strictly with BW enum width:
     #
-    # X70 legacy:
-    #   word1 bit 6      = UL present
-    #   word2 bits 6..12 = DL antenna enum
-    #   word2 bits 13..15 = UL antenna enum
+    # X60 HI inline (compact_8, 8 bytes, 5-bit BW):
+    #   word1 bits 0..4   = dl_bw_per_cc (5 bits)
+    #   word1 bits 5..9   = ul_bw_class (5 bits)
+    #   word1 bits 10..14 = ul_bw_per_cc (5 bits)
+    #   word2 bits 0..6   = dl_max_antennas_index (7 bits)
+    #   word2 bits 7..13  = ul_max_antennas_index (7 bits)
+    #   word2 bits 14..15 = max_scs (2 bits: 0=120kHz, 1=15kHz, 2=30kHz)
+    #   word3 bits 0..7   = per-band capability / FR / SRS / PC flags
     #
-    # Sony/Samsung later generated:
-    #   word1 bits 6..10 = full UL bandwidth class
-    #   word2 bits 6..12 = DL antenna enum
-    #   word2 bits 13..15 + word3 bits 0..3 = UL antenna enum
+    # X65/X70 (x70_legacy_12 / later_generated_12, 12 bytes, 6-bit BW):
+    #   word1 bits 0..5   = dl_bw_per_cc (6 bits)
+    #   word1 bits 6..10  = ul_bw_class (5 bits)
+    #   word2 bits 0..5   = ul_bw_per_cc (6 bits)
+    #   word2 bits 6..12  = dl_max_antennas_index (7 bits)
+    #   word2 bits 13..15 + word3 bits 0..3 = ul_max_antennas_index (7 bits)
     #
-    # Native aligned:
-    #   word1 bit 6      = alignment/reserved
-    #   word1 bits 7..11 = full UL bandwidth class
-    #   word2 bit 6      = alignment/reserved
-    #   word2 bits 7..13 = DL antenna enum
-    #   word2 bits 14..15 + word3 bits 0..4 = UL antenna enum
+    # X75/DE (native_aligned_12, 12 bytes, 7-bit BW):
+    #   word1 bits 0..6   = dl_bw_per_cc (7 bits)
+    #   word1 bits 7..11  = ul_bw_class (5 bits)
+    #   word2 bits 0..6   = ul_bw_per_cc (7 bits)
+    #   word2 bits 7..13  = dl_max_antennas_index (7 bits)
+    #   word2 bits 14..15 + word3 bits 0..4 = ul_max_antennas_index (7 bits)
     layout = descriptor.band_group_layout
-    if layout == "native_aligned_12":
+    if layout == "compact_8" or descriptor.band_group_record_size == 8:
+        dl_bw_code = words[1] & 0x1F
+        ul_bw_class_code = (words[1] >> 5) & 0x1F
+        ul_bw_code = (words[1] >> 10) & 0x1F
+        ul_present = ul_bw_class_code != 0
+        field_2_unknown_high = words[1] >> 15
+        dl_antenna_index = words[2] & 0x7F
+        ul_antenna_index = (words[2] >> 7) & 0x7F
+        raw_scs = (words[2] >> 14) & 0x03
+        # In compact_8's 2-bit SCS field, FR2 mmWave encodes 0 for 120 kHz
+        # (normalized to 4 to match the standard 1=15, 2=30, 3=60, 4=120 enum).
+        max_scs: int | None = 4 if (raw_scs == 0 and rat == "NR" and band >= 257) else raw_scs
+        ul_qam_cap_index: int | None = None
+    elif layout == "native_aligned_12":
+        dl_bw_code = words[1] & 0x7F
         ul_bw_class_code = (words[1] >> 7) & 0x1F
         ul_present = ul_bw_class_code != 0
         field_2_unknown_high = words[1] >> 12
+        ul_bw_code = words[2] & 0x7F
         dl_antenna_index = (words[2] >> 7) & 0x7F
         ul_antenna_index = (
             ((words[2] >> 14) & 0x03)
             | ((words[3] & 0x1F) << 2)
         )
-    elif layout == "later_generated_12":
+        max_scs = (words[3] >> 5) & 0x07
+        ul_qam_cap_index = (words[3] >> 8) & 0x03
+    else:
+        dl_bw_code = words[1] & 0x3F
         ul_bw_class_code = (words[1] >> 6) & 0x1F
         ul_present = ul_bw_class_code != 0
         field_2_unknown_high = words[1] >> 11
+        ul_bw_code = words[2] & 0x3F
         dl_antenna_index = (words[2] >> 6) & 0x7F
         ul_antenna_index = (
             ((words[2] >> 13) & 0x07)
             | ((words[3] & 0x0F) << 3)
         )
-    else:
-        ul_present = bool((words[1] >> 6) & 1)
-        ul_bw_class_code = 1 if ul_present else 0
-        field_2_unknown_high = words[1] >> 7
-        dl_antenna_index = (words[2] >> 6) & 0x7F
-        ul_antenna_index = (words[2] >> 13) & 0x07
+        max_scs = (words[3] >> 4) & 0x07
+        ul_qam_cap_index = (words[3] >> 7) & 0x03
 
-    ul_bw_code = words[2] & 0x3F
-    dl_pattern, dl_antenna_name = antenna_info(dl_antenna_index)
-    ul_pattern, ul_antenna_name = antenna_info(ul_antenna_index)
+    dl_pattern, dl_antenna_name = antenna_info(dl_antenna_index, antenna_table)
+    ul_pattern, ul_antenna_name = antenna_info(ul_antenna_index, antenna_table)
 
     return {
         "group_index": index,
@@ -1727,6 +1886,8 @@ def parse_band_group(data: bytes, descriptor: Descriptor, index: int) -> dict[st
         "ul_antenna_index": ul_antenna_index,
         "ul_antenna": ul_antenna_name,
         "ul_antenna_pattern": ul_pattern,
+        "max_scs": max_scs,
+        "ul_qam_cap_index": ul_qam_cap_index,
         "feature_word_3_raw": words[3],
         "feature_word_3_hex": f"0x{words[3]:04X}",
         "feature_word_4_raw": words[4],
@@ -1806,6 +1967,8 @@ def parse_combo(
     descriptor: Descriptor,
     band_groups: Sequence[dict[str, Any]],
     combo_index: int,
+    *,
+    antenna_table: Sequence[Sequence[int]] | None = None,
 ) -> dict[str, Any]:
     if descriptor.descriptor_layout in ("hi_inline_100", "magnus_inline_150"):
         offset = (
@@ -1832,7 +1995,9 @@ def parse_combo(
         )
         entries: list[dict[str, Any]] = []
         for position in range(num_band_entries):
-            entry = parse_band_group(data, inline_descriptor, position)
+            entry = parse_band_group(
+                data, inline_descriptor, position, antenna_table=antenna_table
+            )
             entry["group_index"] = None
             entry["position"] = position
             entries.append(entry)
@@ -1896,6 +2061,13 @@ def parse_combo(
         envelope_mask,
         subset_mask,
     ) = read_combo_header(data, offset, descriptor.count_byte_offset)
+    if descriptor.count_byte_offset == 26:
+        raw_count_byte = data[offset + 26]
+        higher_power_limit: bool | None = bool(raw_count_byte & 0x80)
+        bcs_num_value: int | None = reserved_byte_2
+    else:
+        higher_power_limit = None
+        bcs_num_value = None
     group_indices = list(all_group_indices[:num_band_entries])
     entries: list[dict[str, Any]] = []
     for position, group_index in enumerate(group_indices):
@@ -1943,8 +2115,8 @@ def parse_combo(
         "combo_flags": combo_flags,
         "combo_flags_hex": f"0x{combo_flags:02X}",
         **property_fields,
-        "bcs_num": None,
-        "higher_power_limit": None,
+        "bcs_num": bcs_num_value,
+        "higher_power_limit": higher_power_limit,
         "reserved_byte_1": reserved_byte_1,
         "reserved_byte_2": reserved_byte_2,
         "num_band_entries": num_band_entries,
@@ -1959,6 +2131,192 @@ def parse_combo(
     }
 
 
+def infer_antenna_index_offset(
+    entries: Sequence[dict[str, Any]],
+    antenna_table: Sequence[Sequence[int]],
+) -> int:
+    """Detect 0-based vs 1-based external antenna table indexing.
+
+    Standard Qualcomm antenna tables reserve index 0 for INVALID/NONE (1=1x1,
+    2=2x2, 3=4x4). Older ELFs referencing a 0-based table (0=1x1, 1=2x2,
+    2=4x4, 3=1+1, ...) appear halved when looked up directly (e.g. n28+n41
+    decodes as 1+2 instead of 2+4) and misalign multi-CC carrier counts.
+    """
+    if not entries:
+        return 0
+
+    def evaluate(offset: int) -> dict[str, int]:
+        st = {
+            "oob": 0,
+            "dl_shape_err": 0,
+            "ul_shape_err": 0,
+            "zero_dl_on_active": 0,
+            "zero_ul_on_active": 0,
+            "class_a_bands": 0,
+            "class_a_1x1": 0,
+            "class_a_2x2": 0,
+            "class_a_4x4": 0,
+        }
+        seen_a_bands: set[tuple[str, int]] = set()
+        for entry in entries:
+            dl_cls = entry["dl_bw_class_code"]
+            dl_raw = entry["dl_antenna_index"]
+            if dl_cls > 0:
+                idx = dl_raw + offset
+                if not 0 <= idx < len(antenna_table):
+                    st["oob"] += 1
+                else:
+                    pat = antenna_table[idx]
+                    cc = sum(1 for v in pat if v)
+                    if idx == 0:
+                        st["zero_dl_on_active"] += 1
+                    exp = FR1_BW_CLASS_CC_COUNT.get(dl_cls)
+                    if exp is not None and cc != exp:
+                        st["dl_shape_err"] += 1
+                    if dl_cls == 1 and cc == 1:
+                        seen_a_bands.add((entry["rat"], entry["band"]))
+                        if pat[0] == 1:
+                            st["class_a_1x1"] += 1
+                        elif pat[0] == 2:
+                            st["class_a_2x2"] += 1
+                        elif pat[0] == 4:
+                            st["class_a_4x4"] += 1
+            ul_cls = entry.get("ul_bw_class_code", 0)
+            ul_raw = entry["ul_antenna_index"]
+            if ul_cls > 0:
+                idx = ul_raw + offset
+                if not 0 <= idx < len(antenna_table):
+                    st["oob"] += 1
+                else:
+                    pat = antenna_table[idx]
+                    cc = sum(1 for v in pat if v)
+                    if idx == 0:
+                        st["zero_ul_on_active"] += 1
+                    exp = FR1_BW_CLASS_CC_COUNT.get(ul_cls)
+                    if exp is not None and cc != exp:
+                        st["ul_shape_err"] += 1
+        st["class_a_bands"] = len(seen_a_bands)
+        return st
+
+    s0 = evaluate(0)
+    s1 = evaluate(1)
+    if s1["oob"] > 0:
+        return 0
+
+    err0 = s0["dl_shape_err"] + s0["ul_shape_err"] + s0["zero_dl_on_active"] + s0["zero_ul_on_active"]
+    err1 = s1["dl_shape_err"] + s1["ul_shape_err"] + s1["zero_dl_on_active"] + s1["zero_ul_on_active"]
+
+    if err1 < err0 and (err1 == 0 or err1 * 2 <= err0):
+        return 1
+    if (
+        err0 == 0
+        and err1 == 0
+        and s0["class_a_bands"] >= 4
+        and s0["class_a_1x1"] > 0
+        and s0["class_a_2x2"] > 0
+        and s0["class_a_4x4"] == 0
+        and s1["class_a_4x4"] > 0
+    ):
+        return 1
+    return 0
+
+
+def apply_antenna_index_offset(
+    entries: Sequence[dict[str, Any]],
+    antenna_table: Sequence[Sequence[int]],
+    offset: int,
+) -> None:
+    """Re-resolve antenna labels/patterns in place when 0-based calibration applies."""
+    if offset == 0:
+        return
+    for entry in entries:
+        if entry["dl_bw_class_code"] > 0:
+            dl_idx = entry["dl_antenna_index"] + offset
+            dl_pat, dl_name = antenna_info(dl_idx, antenna_table)
+            entry["dl_antenna_index"] = dl_idx
+            entry["dl_antenna"] = dl_name
+            entry["dl_antenna_pattern"] = dl_pat
+        if entry.get("ul_bw_class_code", 0) > 0:
+            ul_idx = entry["ul_antenna_index"] + offset
+            ul_pat, ul_name = antenna_info(ul_idx, antenna_table)
+            entry["ul_antenna_index"] = ul_idx
+            entry["ul_antenna"] = ul_name
+            entry["ul_antenna_pattern"] = ul_pat
+
+
+def validate_table_property_fields(
+    combinations: list[dict[str, Any]],
+    descriptor: Descriptor,
+) -> dict[str, Any]:
+    """Semantically validate decoded combo property fields across the table.
+
+    Catches shifted bitfield layouts where bits 6..7 of the property byte do
+    not carry Rel-16 UL TX switching (which otherwise reports switchedUL/dualUL
+    on single-UL combos or across 100% of a table).
+    """
+    total = len(combinations)
+    total_1ul = 0
+    bad_1ul_tx = 0
+    valid_2ul_tx = 0
+    pc7_count = 0
+
+    for combo in combinations:
+        entries = combo["entries"]
+        ul_bands = {
+            (e["rat"], e["band"])
+            for e in entries
+            if e.get("ul_present") or e.get("ul_bw_class_code", 0) > 0
+        }
+        has_sul = any(
+            e["rat"] == "NR" and e["band"] in NR_SUL_BANDS for e in entries
+        )
+        tx_raw = combo.get("ul_tx_switch_type_raw") or 0
+        if len(ul_bands) <= 1 and not has_sul:
+            total_1ul += 1
+            if tx_raw != 0:
+                bad_1ul_tx += 1
+        elif tx_raw != 0:
+            valid_2ul_tx += 1
+
+        if combo.get("power_class_raw") == 7:
+            pc7_count += 1
+
+    ul_tx_reliable = True
+    ul_tx_reason: str | None = None
+    if bad_1ul_tx > 0 and (
+        (total_1ul > 0 and bad_1ul_tx / total_1ul > 0.05)
+        or bad_1ul_tx > valid_2ul_tx
+    ):
+        ul_tx_reliable = False
+        ul_tx_reason = (
+            f"bits 6..7 non-zero on {bad_1ul_tx}/{total_1ul} single-UL non-SUL "
+            f"combos (vs {valid_2ul_tx} multi-UL combos); property byte layout "
+            "differs from Rel-16 ul_tx_switch_type"
+        )
+    elif descriptor.descriptor_layout == "hi_inline_100":
+        # X60 hi_inline_100 predates Rel-16 UL TX switching in byte +96.
+        if bad_1ul_tx > 0 or valid_2ul_tx > 0:
+            ul_tx_reliable = False
+            ul_tx_reason = "hi_inline_100 property byte +96 does not carry Rel-16 ul_tx_switch_type"
+
+    if not ul_tx_reliable:
+        for combo in combinations:
+            combo["ul_tx_switch_type_raw"] = None
+            combo["ul_tx_switch_type"] = None
+            combo["ul_tx_switch_label"] = "unverified"
+
+    pc_reliable = not (total > 0 and pc7_count / total > 0.05)
+    return {
+        "ul_tx_switch_reliable": ul_tx_reliable,
+        "ul_tx_switch_reason": ul_tx_reason,
+        "single_ul_tx_switch_hits": bad_1ul_tx,
+        "single_ul_combos": total_1ul,
+        "multi_ul_tx_switch_hits": valid_2ul_tx,
+        "power_class_reliable": pc_reliable,
+        "invalid_power_class_7_count": pc7_count,
+    }
+
+
 def parse_descriptor(
     path: Path,
     data: bytes,
@@ -1969,18 +2327,60 @@ def parse_descriptor(
     detected_table_count: int,
     embedded_path: str | None = None,
 ) -> dict[str, Any]:
+    embedded_ant = read_embedded_antenna_table(
+        data, descriptor.antenna_table_file_offset, descriptor.antenna_table_count
+    )
+    active_antenna_table: list[list[int]] = (
+        embedded_ant if embedded_ant is not None else ANTENNA_TABLE
+    )
+    antenna_table_source = (
+        "embedded_elf" if embedded_ant is not None else "builtin_1based"
+    )
+
     band_groups = (
         []
         if descriptor.descriptor_layout in ("hi_inline_100", "magnus_inline_150")
         else [
-            parse_band_group(data, descriptor, index)
+            parse_band_group(
+                data, descriptor, index, antenna_table=active_antenna_table
+            )
             for index in range(descriptor.band_group_count)
         ]
     )
+
+    antenna_index_offset = 0
+    if embedded_ant is None and band_groups:
+        antenna_index_offset = infer_antenna_index_offset(
+            band_groups, active_antenna_table
+        )
+        if antenna_index_offset:
+            apply_antenna_index_offset(
+                band_groups, active_antenna_table, antenna_index_offset
+            )
+            antenna_table_source = "builtin_0based_calibrated"
+
     combinations = [
-        parse_combo(data, descriptor, band_groups, index)
+        parse_combo(
+            data, descriptor, band_groups, index, antenna_table=active_antenna_table
+        )
         for index in range(descriptor.combo_count)
     ]
+
+    if embedded_ant is None and not band_groups:
+        all_inline_entries = [
+            entry for combo in combinations for entry in combo["entries"]
+        ]
+        antenna_index_offset = infer_antenna_index_offset(
+            all_inline_entries, active_antenna_table
+        )
+        if antenna_index_offset:
+            apply_antenna_index_offset(
+                all_inline_entries, active_antenna_table, antenna_index_offset
+            )
+            antenna_table_source = "builtin_0based_calibrated"
+
+    property_validation = validate_table_property_fields(combinations, descriptor)
+
     if table_kind == "nrdc":
         for combo in combinations:
             combo["rat_mix"] = "NR-DC"
@@ -2013,14 +2413,16 @@ def parse_descriptor(
             "combo_record_size": descriptor.combo_record_size,
             "component_count_byte_offset": descriptor.count_byte_offset,
             "band_group_record_size": descriptor.band_group_record_size,
+            "antenna_table_source": antenna_table_source,
+            "antenna_index_offset": antenna_index_offset,
+            "property_validation": property_validation,
             "known_bandwidth_parts_mhz": KNOWN_BANDWIDTH_PARTS_MHZ,
             "notes": [
                 "Unknown bandwidth and feature codes are retained as raw values.",
                 "Some rare Qualcomm bandwidth-index mappings are inferred.",
                 "BC_ID is not stored in these hardware RF source records.",
-                "Combination-property bits 0..2 are power class; bits 6..7 are UL TX switching.",
-                "X75-native band groups use one-bit-aligned UL-class and antenna fields.",
-                "Later generated band groups store UL class in word1 bits 6..10 and extend the UL antenna enum into word3 bits 0..3.",
+                "Combination-property bits 0..2 are power class; bits 6..7 are UL TX switching when semantically validated.",
+                "Band-group packing is self-calibrated across 5-bit (X60 compact_8), 6-bit (X65/X70), and 7-bit (X75/DE) BW layouts.",
                 "DL bandwidth class uses the high five bits of band_code.",
                 "B826 repacks these source records; it is not a byte-for-byte copy.",
             ],
@@ -2047,6 +2449,8 @@ def parse_descriptor(
             "used_band_group_count": len(used_group_indices),
             "used_band_group_indices": used_group_indices,
             "antenna_table_count": descriptor.antenna_table_count,
+            "antenna_table_source": antenna_table_source,
+            "antenna_index_offset": antenna_index_offset,
             "descriptor_layout": descriptor.descriptor_layout,
             "band_group_layout": descriptor.band_group_layout,
             "antenna_table_va": descriptor.antenna_table_va,
@@ -2056,9 +2460,9 @@ def parse_descriptor(
             {
                 "index": index,
                 "pattern": pattern,
-                "name": antenna_info(index)[1],
+                "name": antenna_info(index, active_antenna_table)[1],
             }
-            for index, pattern in enumerate(ANTENNA_TABLE)
+            for index, pattern in enumerate(active_antenna_table)
         ],
         "band_groups": band_groups,
         "combinations": combinations,
